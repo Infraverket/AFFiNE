@@ -147,6 +147,8 @@ impl DesktopShellView {
     pub fn new(state: DesktopAppState, cx: &mut Context<Self>) -> Self {
         cx.on_release(crate::views_extra::illustrations::release_shell_images)
             .detach();
+        cx.on_release(|shell, cx| shell.release_contributed_confirm(cx))
+            .detach();
         let mut state = state;
         let prefs_path = state.prefs_path.clone();
         preferences::restore_sidebar_and_panel_widths(prefs_path.as_deref(), &mut state);
@@ -755,6 +757,7 @@ impl Render for DesktopShellView {
         root = root.children(self.render_collection_editor(&editor_focus, window, cx));
         root = root.children(self.render_collection_prompt(palette, window, cx));
         root = root.children(crate::sidebar::render_link_picker(self, palette, cx));
+        root = root.children(self.render_contributed_confirm((vp_w, vp_h), palette, window, cx));
         root = root.children(crate::views_extra::notifications::unavailable_popup(
             self,
             (vp_w, vp_h),

@@ -506,7 +506,7 @@ impl SettingsModal {
             },
             title: Key::CloudBillingLicenseDeactivateTitle.t(locale).into(),
             description: description.into(),
-            confirm_label: Key::SettingsCloudConfirm.t(locale),
+            confirm_label: Key::SettingsCloudConfirm.t(locale).into(),
             language: &lang,
             writable: !busy,
             focus: &state.buttons,

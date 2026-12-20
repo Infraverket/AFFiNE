@@ -259,7 +259,7 @@ pub(super) fn render(
         },
         title: Key::ShellWorkbenchCollectionAddDocTitle.t(locale).into(),
         description: Key::ShellWorkbenchCollectionAddDocDesc.t(locale).into(),
-        confirm_label: Key::ShellWorkbenchConfirm.t(locale),
+        confirm_label: Key::ShellWorkbenchConfirm.t(locale).into(),
         language,
         writable,
         focus: &state.buttons,

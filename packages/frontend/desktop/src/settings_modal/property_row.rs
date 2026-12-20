@@ -484,7 +484,7 @@ impl SettingsModal {
             },
             title: Key::SettingsWorkspaceDeleteProperty.t(locale).into(),
             description: affine_i18n::settings_workspace_delete_property_desc(locale, &name).into(),
-            confirm_label: Key::SettingsWorkspaceConfirm.t(locale),
+            confirm_label: Key::SettingsWorkspaceConfirm.t(locale).into(),
             language: &language,
             writable,
             focus: &state.delete_buttons,

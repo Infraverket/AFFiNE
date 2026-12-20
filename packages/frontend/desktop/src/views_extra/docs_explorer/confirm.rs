@@ -219,7 +219,7 @@ pub(in crate::views_extra) fn render_trash_prompt(
         },
         title: title.into(),
         description: description.into(),
-        confirm_label: Key::ShellWorkbenchDelete.t(locale),
+        confirm_label: Key::ShellWorkbenchDelete.t(locale).into(),
         language,
         writable: !shell.read(app).is_workspace_readonly(),
         focus: &state.buttons,

@@ -2107,7 +2107,7 @@ mod tests {
                             },
                             title: "Confirm action".into(),
                             description: "Proceed with modal transition check.".into(),
-                            confirm_label: "Confirm",
+                            confirm_label: "Confirm".into(),
                             language: "en",
                             writable: true,
                             focus,

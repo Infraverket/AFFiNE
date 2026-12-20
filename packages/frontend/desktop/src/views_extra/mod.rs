@@ -351,6 +351,16 @@ fn update_tag(state: &mut crate::state::DesktopAppState, id: &str, tag: &str, ad
 }
 
 #[cfg(test)]
+pub(crate) fn set_test_explorer_modal(
+    shell: &Entity<DesktopShellView>,
+    modal: EntityId,
+    active: bool,
+    app: &mut App,
+) {
+    register_explorer_modal(shell, modal, move |_, _| Some(active), app);
+}
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

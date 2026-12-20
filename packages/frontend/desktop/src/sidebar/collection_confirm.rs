@@ -94,7 +94,7 @@ impl CollectionConfirm {
             },
             title: Key::ShellWorkbenchCollectionAddDocTitle.t(locale).into(),
             description: description.into(),
-            confirm_label: Key::ShellWorkbenchConfirm.t(locale),
+            confirm_label: Key::ShellWorkbenchConfirm.t(locale).into(),
             language,
             writable,
             focus: &state.focus,

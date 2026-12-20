@@ -580,7 +580,7 @@ impl SettingsModal {
             },
             title: affine_i18n::settings_storage_delete_title(locale, &selected).into(),
             description: Key::SettingsStorageDeleteWarning.t(locale).into(),
-            confirm_label: Key::SettingsStorageDelete.t(locale),
+            confirm_label: Key::SettingsStorageDelete.t(locale).into(),
             language: &language,
             writable,
             focus: &data.buttons,

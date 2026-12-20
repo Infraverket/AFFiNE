@@ -331,7 +331,7 @@ impl DesktopShellView {
     /// changed its editor, visit, page generation, or session epoch, its action is no longer
     /// visible, or a modal of the shell is open.
     pub(crate) fn close_stale_panel(&mut self, cx: &App) {
-        let keep = !self.has_open_shell_overlay()
+        let keep = !self.has_panel_blocking_overlay()
             && (self.contributions.panel.as_ref()).is_some_and(|panel| {
                 self.pane_matches_target(&panel.target, cx)
                     && (self.contributions.actions.iter())
@@ -351,6 +351,9 @@ impl DesktopShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.has_contributed_confirm() {
+            return false;
+        }
         let Some(panel) = self.contributions.panel.as_ref() else {
             return false;
         };
@@ -535,6 +538,9 @@ fn dismiss_anchored_panel_outside(shell: &WeakEntity<DesktopShellView>, id: u64,
     };
     let guard = {
         let view = entity.read(cx);
+        if view.has_contributed_confirm() {
+            return;
+        }
         let Some(panel) = view
             .contributions
             .panel
@@ -633,6 +639,9 @@ pub(crate) fn render_anchored_panel(
         })
         // An `Escape` that no view inside the panel took closes it.
         .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+            if shell.has_contributed_confirm() {
+                return;
+            }
             let keystroke = &event.keystroke;
             if keystroke.key == "escape" && keystroke.modifiers.number_of_modifiers() == 0 {
                 shell.close_panel_to_editor(window, cx);

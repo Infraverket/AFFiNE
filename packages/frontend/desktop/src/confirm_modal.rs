@@ -174,7 +174,7 @@ pub(crate) struct ConfirmModal<'a> {
     pub(crate) ids: ConfirmIds,
     pub(crate) title: SharedString,
     pub(crate) description: SharedString,
-    pub(crate) confirm_label: &'static str,
+    pub(crate) confirm_label: SharedString,
     pub(crate) language: &'a str,
     pub(crate) writable: bool,
     pub(crate) focus: &'a ConfirmFocus,
@@ -199,7 +199,7 @@ fn click(action: &ConfirmAction) -> impl Fn(&ui::ClickEvent, &mut Window, &mut A
 impl ConfirmModal<'_> {
     /// Renders the card. `window` marks the focused button in snapshots when it is given.
     pub(crate) fn render(self, window: Option<&Window>) -> Stateful<Div> {
-        self.render_with_fill(None, None, None, window)
+        self.render_with_fill(true, None, None, None, window)
     }
 
     /// Renders the card with separate harness snapshot IDs for its runtime-keyed controls.
@@ -208,7 +208,18 @@ impl ConfirmModal<'_> {
         snaps: ConfirmSnapshots,
         window: Option<&Window>,
     ) -> Stateful<Div> {
-        self.render_with_fill(None, Some(snaps), None, window)
+        self.render_with_fill(true, None, Some(snaps), None, window)
+    }
+
+    /// Renders the card with explicit `destructive` styling and optional custom cancel label.
+    pub(crate) fn render_styled(
+        self,
+        destructive: bool,
+        cancel_label: Option<SharedString>,
+        snaps: Option<ConfirmSnapshots>,
+        window: Option<&Window>,
+    ) -> Stateful<Div> {
+        self.render_with_fill(destructive, cancel_label, snaps, None, window)
     }
 
     /// Renders the card with the primary button fill.
@@ -217,7 +228,7 @@ impl ConfirmModal<'_> {
         cancel_label: &'static str,
         window: Option<&Window>,
     ) -> Stateful<Div> {
-        self.render_with_fill(Some(cancel_label), None, None, window)
+        self.render_with_fill(false, Some(cancel_label.into()), None, None, window)
     }
 
     /// Renders the card with the primary button fill, separate harness snapshot IDs, and
@@ -230,7 +241,13 @@ impl ConfirmModal<'_> {
         content: AnyElement,
         window: Option<&Window>,
     ) -> Stateful<Div> {
-        self.render_with_fill(Some(cancel_label), Some(snaps), Some(content), window)
+        self.render_with_fill(
+            false,
+            Some(cancel_label.into()),
+            Some(snaps),
+            Some(content),
+            window,
+        )
     }
 
     /// Renders the card with the primary button fill and separate harness snapshot IDs.
@@ -240,12 +257,13 @@ impl ConfirmModal<'_> {
         snaps: ConfirmSnapshots,
         window: Option<&Window>,
     ) -> Stateful<Div> {
-        self.render_with_fill(Some(cancel_label), Some(snaps), None, window)
+        self.render_with_fill(false, Some(cancel_label.into()), Some(snaps), None, window)
     }
 
     fn render_with_fill(
         self,
-        primary_cancel: Option<&'static str>,
+        destructive: bool,
+        custom_cancel: Option<SharedString>,
         snaps: Option<ConfirmSnapshots>,
         extra: Option<AnyElement>,
         window: Option<&Window>,
@@ -271,7 +289,8 @@ impl ConfirmModal<'_> {
         let focused = |handle: &FocusHandle| window.is_some_and(|window| handle.is_focused(window));
         let locale = Locale::parse(self.language);
         let close_label = Key::SettingsGeneralClose.t(locale);
-        let cancel_label = primary_cancel.unwrap_or(Key::SettingsGeneralCancel.t(locale));
+        let cancel_label: SharedString =
+            custom_cancel.unwrap_or_else(|| Key::SettingsGeneralCancel.t(locale).into());
         let tokens = theme_tokens_for(self.theme);
         let token = |name, fallback| theme_color(tokens, name, fallback);
         let panel_bg = token(
@@ -286,10 +305,10 @@ impl ConfirmModal<'_> {
             "--affine-v2-button-secondary",
             Rgba::new(255, 255, 255, 255),
         );
-        let confirm_fill = if primary_cancel.is_some() {
-            token("--affine-v2-button-primary", Rgba::new(30, 150, 235, 255))
-        } else {
+        let confirm_fill = if destructive {
             token("--affine-v2-button-error", Rgba::new(237, 63, 63, 255))
+        } else {
+            token("--affine-v2-button-primary", Rgba::new(30, 150, 235, 255))
         };
         let primary_border = token(
             "--affine-v2-layer-insideBorder-primaryBorder",
@@ -356,11 +375,11 @@ impl ConfirmModal<'_> {
             .snapshot_text(self.description);
 
         let footer_button =
-            |id: &'static str, snap: SnapshotId, label: &'static str, handle: &FocusHandle| {
+            |id: &'static str, snap: SnapshotId, label: SharedString, handle: &FocusHandle| {
                 div()
                     .id(id)
                     .snapshot(snap, dialog_parent.clone())
-                    .snapshot_text(label)
+                    .snapshot_text(label.clone())
                     .snapshot_focused(focused(handle))
                     .track_focus(handle)
                     .flex()

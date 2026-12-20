@@ -432,7 +432,7 @@ pub(crate) fn render(
         },
         title: Key::DesktopCreateWorkspaceTitle.t(locale).into(),
         description: Key::DesktopCreateWorkspaceDescription.t(locale).into(),
-        confirm_label: Key::ShellWorkbenchCreate.t(locale),
+        confirm_label: Key::ShellWorkbenchCreate.t(locale).into(),
         language: &shell.state.display_language,
         writable,
         focus: &state.buttons,

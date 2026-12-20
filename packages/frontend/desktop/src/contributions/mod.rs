@@ -2,6 +2,9 @@
 //! navigation entries, and editor actions. A public build adds none, so the shell is the same
 //! as without this module.
 
+mod confirm_modal;
+#[cfg(test)]
+mod confirm_modal_tests;
 mod doc_directory;
 mod editor_actions;
 mod editor_handle;
@@ -27,6 +30,8 @@ use ui::{AnyView, App, AppContext as _, Context, Entity, WeakEntity};
 use ui_i18n::Locale;
 use ui_tokens::{ThemeMode, icons::IconDef};
 
+use confirm_modal::ContributedConfirm;
+pub use confirm_modal::{ConfirmDialogSpec, ShellConfirmModal};
 use doc_directory::LiveDirectory;
 pub use doc_directory::{
     CollectionDirectoryEntry, DocDirectoryEntry, DocSyncStatus, ShellDocDirectory,
@@ -308,6 +313,12 @@ impl WindowContributions<'_> {
         ShellEditors::new(contributions.shell.clone(), contributions.live.clone())
     }
 
+    /// Handle for opening a neutral shell-hosted confirmation modal.
+    pub fn confirm_modal(&self) -> ShellConfirmModal {
+        let contributions = &self.shell.contributions;
+        ShellConfirmModal::new(contributions.shell.clone(), contributions.live.clone())
+    }
+
     /// Host-neutral namespaced key-value preference store backed by the shell's preference
     /// storage (JSON preferences file on native, `localStorage` on Web Desktop, or isolated
     /// process memory when no preferences path is bound).
@@ -368,6 +379,8 @@ pub(crate) struct Contributions {
     sync_epoch: u64,
     panel: Option<AnchoredPanel>,
     panel_ids: u64,
+    pub(crate) confirm_modal: Option<ContributedConfirm>,
+    pub(crate) confirm_seq: u64,
     /// The pane whose editor takes the focus again at the next render.
     refocus: Option<PaneId>,
     shell: WeakEntity<DesktopShellView>,
@@ -397,6 +410,8 @@ impl Contributions {
             sync_epoch: 0,
             panel: None,
             panel_ids: 0,
+            confirm_modal: None,
+            confirm_seq: 0,
             refocus: None,
             shell,
         }
@@ -410,6 +425,7 @@ impl Contributions {
             && self.starter_bar_actions.is_empty()
             && self.corner_widget.is_none()
             && self.panel.is_none()
+            && self.confirm_modal.is_none()
             && !self.directory_used.get()
     }
 
@@ -702,6 +718,7 @@ impl DesktopShellView {
     /// language, the kept tab and nav views, the directory cache, the shown editors, and the
     /// anchored panel.
     pub(crate) fn sync_contributions(&mut self, cx: &mut Context<Self>) {
+        self.reconcile_contributed_confirm(cx);
         let locale = self.state.locale();
         self.contributions
             .set_shell_inputs(self.state.theme, locale, cx);

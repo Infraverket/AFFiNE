@@ -121,6 +121,7 @@ impl DesktopShellView {
         if capture_sidebar_modal_key(self, event, window, cx)
             || capture_trash_confirm_key(self, event, window, cx)
             || self.capture_collection_prompt_key(event, window, cx)
+            || self.capture_contributed_confirm_key(event, window, cx)
         {
             return;
         }
@@ -201,6 +202,11 @@ impl DesktopShellView {
 
     /// Reads shell state for rendering and commands that can run before the next paint.
     pub(crate) fn has_open_shell_overlay(&self) -> bool {
+        self.has_panel_blocking_overlay() || self.has_contributed_confirm()
+    }
+
+    /// Shell overlays that also invalidate an open anchored editor-action panel.
+    pub(crate) fn has_panel_blocking_overlay(&self) -> bool {
         self.state.quick_search.open
             || self.state.modal.is_some()
             || self.blocks_tab_commands()
@@ -286,8 +292,9 @@ impl DesktopShellView {
         })
     }
 
-    fn blocks_app_tab_change(&self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn blocks_app_tab_change(&self, cx: &mut Context<Self>) -> bool {
         self.blocks_tab_commands()
+            || self.has_contributed_confirm()
             || has_active_trash_confirm(self, cx)
             || has_active_explorer_modal(self, cx)
             || self.tab_input_needs_protection(cx)

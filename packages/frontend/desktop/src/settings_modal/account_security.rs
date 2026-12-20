@@ -739,7 +739,7 @@ pub(super) fn render_revoke_session_overlay(
         },
         title: title.into(),
         description: description.into(),
-        confirm_label,
+        confirm_label: confirm_label.into(),
         language: lang,
         writable: true,
         focus: &state.buttons,

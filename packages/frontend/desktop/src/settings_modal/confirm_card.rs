@@ -538,9 +538,9 @@ pub(super) fn render_delete_confirm_overlay(
                 crate::locale_format::delete_workspace_confirm_description(locale, &ws_name).into()
             },
             confirm_label: if leave {
-                Key::SettingsCloudLeave.t(locale)
+                Key::SettingsCloudLeave.t(locale).into()
             } else {
-                Key::SettingsGeneralDelete.t(locale)
+                Key::SettingsGeneralDelete.t(locale).into()
             },
             language: &lang,
             writable,

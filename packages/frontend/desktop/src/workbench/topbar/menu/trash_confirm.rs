@@ -181,7 +181,7 @@ impl TrashConfirm {
             },
             title: heading.t(locale).into(),
             description: description.into(),
-            confirm_label: Key::ShellWorkbenchDelete.t(locale),
+            confirm_label: Key::ShellWorkbenchDelete.t(locale).into(),
             language,
             writable,
             focus: &self.focus,
