@@ -105,7 +105,7 @@ mod heading;
 mod mindmap_conflicts;
 mod rich_blocks;
 pub(crate) use cache::SnapshotReadCache;
-pub(crate) use cache_splice::DirectTopologyPatch;
+pub use cache_splice::DirectTopologyPatch;
 pub(crate) use rich_blocks::detect_table_storage_mode;
 mod surface;
 mod transcription;

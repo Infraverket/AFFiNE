@@ -451,7 +451,12 @@ impl PlaygroundView {
     ) {
         let update = commit.as_mut().map(|c| std::mem::take(&mut c.update));
         let dirty = self.single_body_text_history_block(commit.as_ref());
+        let splice_pre = dirty
+            .is_none()
+            .then(|| self.prepare_history_flow_splice())
+            .flatten();
         self.did_edit_inner(update, dirty, Some(w), true, cx);
+        self.finish_history_flow_splice(splice_pre);
     }
 
     pub(crate) fn did_edit_in(

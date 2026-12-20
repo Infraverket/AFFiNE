@@ -1,12 +1,69 @@
+use std::collections::{HashMap, VecDeque};
+
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use y_octo::{
-    Any, RelativePosition, SessionCommit, SessionReadValue, SessionValue, TextDeltaOp, TextInsert,
-    TypePath, TypeTarget,
+    Any, PathSegment, RelativePosition, SessionCommit, SessionOriginKind, SessionReadValue,
+    SessionValue, TextDeltaOp, TextInsert, TypePath, TypeTarget,
 };
 
-use crate::{DocError, DocResult, schema::UnknownBlock};
+use crate::{DocError, DocResult, read::DirectTopologyPatch, schema::UnknownBlock};
 
-use super::{PageDocSession, ResolvedSelection, SelectionSnapshot, block_target};
+use super::{PageDocSession, ResolvedSelection, SelectionSnapshot, block_target, children_target};
+
+const MAX_HISTORY_SPLICE_ORIGINS: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HistorySpliceOrigin {
+    pub(super) parent_id: String,
+    pub(super) survivor_id: String,
+}
+
+#[derive(Default)]
+pub(super) struct HistorySpliceOriginTable {
+    entries: HashMap<String, HistorySpliceOrigin>,
+    order: VecDeque<String>,
+}
+
+impl HistorySpliceOriginTable {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn insert(&mut self, transient_id: String, parent_id: String, survivor_id: String) {
+        let origin = HistorySpliceOrigin {
+            parent_id,
+            survivor_id,
+        };
+        if self.entries.insert(transient_id.clone(), origin).is_none() {
+            self.order.push_back(transient_id);
+        }
+        while self.entries.len() > MAX_HISTORY_SPLICE_ORIGINS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        if self.order.len() > MAX_HISTORY_SPLICE_ORIGINS * 2 {
+            self.order.retain(|key| self.entries.contains_key(key));
+        }
+    }
+
+    pub(super) fn get(&self, transient_id: &str) -> Option<&HistorySpliceOrigin> {
+        self.entries.get(transient_id)
+    }
+
+    pub(super) fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+        if self.entries.is_empty() {
+            self.order.clear();
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
 
 impl PageDocSession {
     /// The key that marks an embed op in the text deltas of a block snapshot
@@ -168,10 +225,155 @@ impl PageDocSession {
         self.run_history_step(true)
     }
 
+    fn classify_history_topology_patch(
+        &self,
+        commit: &SessionCommit<SelectionSnapshot>,
+    ) -> Option<DirectTopologyPatch> {
+        if !matches!(
+            commit.origin_kind,
+            SessionOriginKind::Undo { .. } | SessionOriginKind::Redo { .. }
+        ) || !commit.subdocs_added.is_empty()
+            || !commit.subdocs_removed.is_empty()
+            || commit.changed.is_empty()
+        {
+            return None;
+        }
+        let mut transient_id: Option<&str> = None;
+        let mut parent_id: Option<&str> = None;
+        let mut text_id: Option<&str> = None;
+        for change in &commit.changed {
+            let path = change.path.as_ref().filter(|p| p.root == "blocks")?;
+            match path.segments.as_slice() {
+                [] => {
+                    let [key] = change.keys.as_slice() else {
+                        return None;
+                    };
+                    if transient_id.replace(key.as_str()).is_some() {
+                        return None;
+                    }
+                }
+                [PathSegment::Key(id), PathSegment::Key(field)]
+                    if field == "sys:children" && change.keys.is_empty() =>
+                {
+                    if parent_id.replace(id.as_str()).is_some() {
+                        return None;
+                    }
+                }
+                [PathSegment::Key(id), PathSegment::Key(field)]
+                    if field == "prop:text" && change.keys.is_empty() =>
+                {
+                    if text_id.replace(id.as_str()).is_some() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let (Some(transient_id), Some(parent_id)) = (transient_id, parent_id) else {
+            return None;
+        };
+        let origin = self
+            .history_splice_origins
+            .borrow()
+            .get(transient_id)?
+            .clone();
+        if origin.parent_id != parent_id
+            || text_id.is_some_and(|id| id != origin.survivor_id)
+            || transient_id == parent_id
+            || origin.survivor_id == parent_id
+            || transient_id == origin.survivor_id
+        {
+            return None;
+        }
+        let cache = self.snapshot_cache.borrow();
+        let (old_children, slot) =
+            cache.history_splice_parent_context(parent_id, &origin.survivor_id)?;
+        let old_len = old_children.len();
+        let transient_val = self
+            .session
+            .get_map_value(&self.blocks_target, transient_id)
+            .ok()?;
+        let Some(SessionReadValue::Array(arr_id)) = self
+            .session
+            .get_map_value(&block_target(parent_id), "sys:children")
+            .ok()?
+        else {
+            return None;
+        };
+        let arr_target = TypeTarget::Identity(arr_id);
+        let read_at = |idx: usize| -> Option<Option<String>> {
+            match self.session.read_array_at(&arr_target, idx as u64).ok()? {
+                None => Some(None),
+                Some(SessionReadValue::Any(Any::String(s))) => Some(Some(s)),
+                Some(_) => None,
+            }
+        };
+        match transient_val {
+            None => {
+                if old_len < 2
+                    || old_children.get(slot + 1).map(String::as_str) != Some(transient_id)
+                    || !cache.leaf_is_childless(transient_id)
+                {
+                    return None;
+                }
+                if read_at(old_len - 2)?.is_none()
+                    || read_at(old_len - 1)?.is_some()
+                    || read_at(slot)?.as_deref() != Some(origin.survivor_id.as_str())
+                {
+                    return None;
+                }
+                if let Some(after) = old_children.get(slot + 2)
+                    && read_at(slot + 1)?.as_deref() != Some(after.as_str())
+                {
+                    return None;
+                }
+                Some(DirectTopologyPatch::Merge {
+                    target_id: origin.survivor_id,
+                    source_parent_id: parent_id.to_owned(),
+                    source_slot: slot + 1,
+                    source_id: transient_id.to_owned(),
+                })
+            }
+            Some(SessionReadValue::Map(_)) => {
+                if cache.contains_leaf(transient_id) {
+                    return None;
+                }
+                if self
+                    .session
+                    .read_array_at(&children_target(transient_id), 0)
+                    .ok()?
+                    .is_some()
+                {
+                    return None;
+                }
+                if read_at(old_len)?.is_none()
+                    || read_at(old_len + 1)?.is_some()
+                    || read_at(slot)?.as_deref() != Some(origin.survivor_id.as_str())
+                    || read_at(slot + 1)?.as_deref() != Some(transient_id)
+                {
+                    return None;
+                }
+                if let Some(after) = old_children.get(slot + 1)
+                    && read_at(slot + 2)?.as_deref() != Some(after.as_str())
+                {
+                    return None;
+                }
+                Some(DirectTopologyPatch::Split {
+                    parent_id: parent_id.to_owned(),
+                    slot,
+                    edited_id: origin.survivor_id,
+                    new_id: transient_id.to_owned(),
+                })
+            }
+            Some(_) => None,
+        }
+    }
+
     fn run_history_step(
         &mut self,
         redo: bool,
     ) -> DocResult<Option<SessionCommit<SelectionSnapshot>>> {
+        self.last_history_topology_patch = None;
         let raw_was_dirty = self.registration_order.borrow().raw_mutation;
         self.sync_raw_registration();
         self.close_history_group()?;
@@ -180,8 +382,30 @@ impl PageDocSession {
         } else {
             self.session.undo_stack(self.undo_stack_id)?
         };
+        let matched_patch = if !raw_was_dirty && let Some(commit) = res.as_ref() {
+            self.classify_history_topology_patch(commit)
+        } else {
+            None
+        };
+        if let Some(patch) = matched_patch.as_ref() {
+            self.snapshot_cache
+                .get_mut()
+                .arm_direct_topology_hint(patch.clone());
+            self.in_direct_topology_commit.set(true);
+        }
         let commit = self.record_commit(res);
+        self.in_direct_topology_commit.set(false);
+        self.snapshot_cache.get_mut().clear_direct_topology_hint();
         self.refresh_surfaces_after_history(commit.as_slice(), raw_was_dirty);
+        if let Some(patch) = matched_patch {
+            if self.snapshot_cache.get_mut().has_pending_topology_patch() {
+                self.apply_topology_patch_to_clean_topology(&patch);
+                self.last_history_topology_patch = Some(patch);
+            } else {
+                self.last_history_topology_patch = None;
+                self.clean_topology.take();
+            }
+        }
         Ok(commit)
     }
 

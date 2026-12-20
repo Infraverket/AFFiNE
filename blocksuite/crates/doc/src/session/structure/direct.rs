@@ -22,8 +22,12 @@ pub(super) enum DirectOutcome<T, F> {
 
 fn commits_preserve_topology(commits: &[SessionCommit<SelectionSnapshot>]) -> bool {
     commits.iter().all(|commit| {
-        commit.origin_kind == SessionOriginKind::LocalTransact
-            && !commit.changed.is_empty()
+        matches!(
+            commit.origin_kind,
+            SessionOriginKind::LocalTransact
+                | SessionOriginKind::Undo { .. }
+                | SessionOriginKind::Redo { .. }
+        ) && !commit.changed.is_empty()
             && commit.changed.iter().all(|change| {
                 let Some(path) = change.path.as_ref() else {
                     return false;
@@ -43,16 +47,78 @@ fn commits_preserve_topology(commits: &[SessionCommit<SelectionSnapshot>]) -> bo
 }
 
 impl PageDocSession {
+    #[cfg(test)]
+    pub(crate) fn has_clean_topology(&self) -> bool {
+        self.clean_topology.borrow().is_some()
+    }
+
     pub(in crate::session) fn clear_clean_topology(&self) {
         self.clean_topology.take();
+        self.history_splice_origins.borrow_mut().clear();
     }
 
     pub(in crate::session) fn invalidate_clean_topology_for_commits(
         &self,
         commits: &[SessionCommit<SelectionSnapshot>],
     ) {
-        if self.clean_topology.borrow().is_some() && !commits_preserve_topology(commits) {
+        if self.in_direct_topology_commit.get() {
+            return;
+        }
+        if !commits_preserve_topology(commits) {
             self.clean_topology.take();
+            self.history_splice_origins.borrow_mut().clear();
+            return;
+        }
+        let mut origins = self.history_splice_origins.borrow_mut();
+        if origins.is_empty() {
+            return;
+        }
+        for commit in commits {
+            if commit.origin_kind != SessionOriginKind::LocalTransact {
+                continue;
+            }
+            for change in &commit.changed {
+                if change
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| p.root == "blocks" && p.segments.is_empty())
+                {
+                    for key in &change.keys {
+                        origins.remove(key);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in crate::session) fn apply_topology_patch_to_clean_topology(
+        &self,
+        patch: &DirectTopologyPatch,
+    ) {
+        let mut slot = self.clean_topology.borrow_mut();
+        let Some(graph) = slot.as_mut() else {
+            return;
+        };
+        let ok = match patch {
+            DirectTopologyPatch::Split {
+                parent_id,
+                slot,
+                new_id,
+                ..
+            } => graph.add_block(new_id, Some(parent_id), Some((*slot + 1) as u64)),
+            DirectTopologyPatch::Merge {
+                source_parent_id,
+                source_slot,
+                source_id,
+                ..
+            } => graph.remove_subtree(
+                source_parent_id,
+                *source_slot,
+                &BTreeSet::from([source_id.clone()]),
+            ),
+        };
+        if !ok || !graph.is_clean_single_parent() {
+            *slot = None;
         }
     }
 
@@ -117,6 +183,7 @@ impl PageDocSession {
         stop_result?;
         result?;
         let commit = commit?;
+        let preserve_history_origins = commit.is_some() && topology_hint.is_some();
         if commit.is_some()
             && let Some(patch) = topology_hint
         {
@@ -124,7 +191,11 @@ impl PageDocSession {
                 .get_mut()
                 .arm_direct_topology_hint(patch);
         }
+        if preserve_history_origins {
+            self.in_direct_topology_commit.set(true);
+        }
         let recorded = self.record_commit(commit);
+        self.in_direct_topology_commit.set(false);
         self.snapshot_cache.get_mut().clear_direct_topology_hint();
         Ok(recorded)
     }
@@ -224,12 +295,14 @@ impl PageDocSession {
                 return Err(err);
             }
         };
+        let can_record_origin = self.open_history_group.is_none();
         let hint = (!graph.is_referenced(new_block_id)).then(|| DirectTopologyPatch::Split {
             parent_id: parent.clone(),
             slot: slot as usize,
             edited_id: block_id.to_owned(),
             new_id: new_block_id.to_owned(),
         });
+        let has_hint = hint.is_some();
         let commit = self.run_direct_undo_step(now_ms, hint, |session, blocks_target| {
             if length > split_utf16 {
                 session.text_remove(&target, split_utf16, length - split_utf16)?;
@@ -246,6 +319,13 @@ impl PageDocSession {
             )?;
             Ok(())
         })?;
+        if commit.is_some() && can_record_origin && has_hint {
+            self.history_splice_origins.borrow_mut().insert(
+                new_block_id.to_owned(),
+                parent.clone(),
+                block_id.to_owned(),
+            );
+        }
         if commit.is_some()
             && self.session.tx_depth() == 0
             && graph.add_block(new_block_id, Some(&parent), Some(insert_index))
@@ -343,6 +423,7 @@ impl PageDocSession {
             ops.extend(delta);
             ops
         };
+        let can_record_origin = self.open_history_group.is_none();
         let hint = DirectTopologyPatch::Merge {
             target_id: target_id.to_owned(),
             source_parent_id: source_parent_id.to_owned(),
@@ -357,6 +438,13 @@ impl PageDocSession {
             session.map_remove(blocks_target, source_id)?;
             Ok(())
         })?;
+        if commit.is_some() && can_record_origin {
+            self.history_splice_origins.borrow_mut().insert(
+                source_id.to_owned(),
+                source_parent_id.to_owned(),
+                target_id.to_owned(),
+            );
+        }
         if commit.is_some()
             && self.session.tx_depth() == 0
             && graph.remove_subtree(

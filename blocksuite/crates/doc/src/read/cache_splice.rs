@@ -31,7 +31,7 @@ pub(super) enum AssembledUpdate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DirectTopologyPatch {
+pub enum DirectTopologyPatch {
     Split {
         parent_id: String,
         slot: usize,
@@ -117,6 +117,18 @@ impl NodePath {
         *entry = slot;
         true
     }
+
+    fn child_slot_of(&self, parent: &Self) -> Option<usize> {
+        let (child_steps, parent_steps) = match (self, parent) {
+            (Self::Root(c), Self::Root(p)) => (c.as_slice(), p.as_slice()),
+            (Self::Detached(ic, c), Self::Detached(ip, p)) if ic == ip => {
+                (c.as_slice(), p.as_slice())
+            }
+            _ => return None,
+        };
+        let (&slot, init) = child_steps.split_last()?;
+        (init == parent_steps).then_some(slot)
+    }
 }
 
 fn is_numbered_list(content: &BlockContent) -> bool {
@@ -136,7 +148,13 @@ fn matches_direct_topology_patch(
     let [commit] = commits else {
         return None;
     };
-    if commit.origin_kind != SessionOriginKind::LocalTransact || commit.changed.is_empty() {
+    if !matches!(
+        commit.origin_kind,
+        SessionOriginKind::LocalTransact
+            | SessionOriginKind::Undo { .. }
+            | SessionOriginKind::Redo { .. }
+    ) || commit.changed.is_empty()
+    {
         return None;
     }
     let mut saw_parent_children = false;
@@ -184,15 +202,59 @@ fn matches_direct_topology_patch(
 }
 
 impl SnapshotReadCache {
-    pub(crate) fn arm_direct_topology_hint(&mut self, patch: DirectTopologyPatch) {
-        if self.initialized
+    pub(crate) fn is_clean_warm_for_topology_splice(&self) -> bool {
+        self.initialized
             && self.pending_topology_patch.is_none()
             && self.dirty_blocks.is_empty()
             && self.dirty_surface_elements.is_empty()
             && self.assembled_dirty_blocks.is_empty()
             && !self.assembled_full_rebuild
             && self.assembled.is_some()
-        {
+    }
+
+    pub(crate) fn has_pending_topology_patch(&self) -> bool {
+        self.pending_topology_patch.is_some()
+    }
+
+    pub(crate) fn history_splice_parent_context(
+        &self,
+        parent_id: &str,
+        survivor_id: &str,
+    ) -> Option<(&[String], usize)> {
+        if !self.is_clean_warm_for_topology_splice() {
+            return None;
+        }
+        let parent_leaf = self.leaves.get(parent_id)?;
+        let survivor_leaf = self.leaves.get(survivor_id)?;
+        if !survivor_leaf.children.is_empty() {
+            return None;
+        }
+        let snap = self.assembled.as_deref()?;
+        let parent_path = self.assembled_paths.get(parent_id)?;
+        let parent_node = resolve_node_ref(snap, parent_path)?;
+        if parent_node.id != parent_id || matches!(parent_node.content, BlockContent::Database(_)) {
+            return None;
+        }
+        let slot = self
+            .assembled_paths
+            .get(survivor_id)?
+            .child_slot_of(parent_path)?;
+        (parent_leaf.children.get(slot).map(String::as_str) == Some(survivor_id))
+            .then_some((parent_leaf.children.as_slice(), slot))
+    }
+
+    pub(crate) fn leaf_is_childless(&self, block_id: &str) -> bool {
+        self.leaves
+            .get(block_id)
+            .is_some_and(|leaf| leaf.children.is_empty())
+    }
+
+    pub(crate) fn contains_leaf(&self, block_id: &str) -> bool {
+        self.leaves.contains_key(block_id)
+    }
+
+    pub(crate) fn arm_direct_topology_hint(&mut self, patch: DirectTopologyPatch) {
+        if self.is_clean_warm_for_topology_splice() {
             self.incoming_topology_hint = Some(patch);
         }
     }
@@ -322,6 +384,7 @@ impl SnapshotReadCache {
                 parent_leaf.children.remove(*source_slot);
                 self.leaves.remove(source_id);
                 self.surface_ids.remove(source_id);
+                self.page_block_ids.remove(source_id);
                 self.dirty_surface_elements.remove(source_id);
                 if text_touched {
                     self.mark_dirty(target_id);
@@ -443,7 +506,11 @@ fn try_splice_split(
     let LeafPayload::Owned(new_owned) = &new_leaf.payload else {
         return false;
     };
-    if new_leaf.flavour == "affine:surface"
+    if matches!(new_leaf.flavour.as_str(), "affine:page" | "affine:surface")
+        || matches!(
+            edited_leaf.flavour.as_str(),
+            "affine:page" | "affine:surface"
+        )
         || surface_has_mindmap(&new_owned.content)
         || matches!(new_owned.content, BlockContent::Database(_))
         || is_numbered_list(&new_owned.content)
@@ -587,6 +654,10 @@ fn try_splice_merge(
         || source_slot >= source_parent.children.len()
         || source_parent.children[source_slot].id != source_id
         || !source_parent.children[source_slot].children.is_empty()
+        || matches!(
+            source_parent.children[source_slot].flavour.as_str(),
+            "affine:page" | "affine:surface"
+        )
     {
         return false;
     }
@@ -611,7 +682,12 @@ fn try_splice_merge(
     let Some(target_node) = resolve_node_ref(snap, &target_path) else {
         return false;
     };
-    if target_node.id != target_id {
+    if target_node.id != target_id
+        || matches!(
+            target_node.flavour.as_str(),
+            "affine:page" | "affine:surface"
+        )
+    {
         return false;
     }
     if let Some(target_parent_path) = target_path.parent()
@@ -977,6 +1053,337 @@ mod tests {
                 assert!(held_arc.block("ghost").is_none(), "{label}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn history_split_and_merge_splice_in_place_and_preserve_clean_topology() -> DocResult {
+        use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
+
+        let mut page = seed_multi_note_page(40)?;
+        // Add a paragraph with UTF-16 emoji, bold, link, and @reference marks.
+        page.add_block("rich", para(""), Some("note"), Some(20), 2)?;
+        let rich_delta = vec![
+            TextDeltaOp::Insert {
+                insert: TextInsert::Text("🎉 ".into()),
+                format: Some(TextAttributes::from([("bold".into(), Any::True)])),
+            },
+            TextDeltaOp::Insert {
+                insert: TextInsert::Text("link".into()),
+                format: Some(TextAttributes::from([(
+                    "link".into(),
+                    Any::String("https://example.com".into()),
+                )])),
+            },
+            TextDeltaOp::Insert {
+                insert: TextInsert::Text(" ".into()),
+                format: Some(TextAttributes::from([(
+                    "reference".into(),
+                    Any::Object(Box::new(
+                        [
+                            ("type".into(), Any::String("LinkedPage".into())),
+                            ("pageId".into(), Any::String("doc-target".into())),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    )),
+                )])),
+            },
+            TextDeltaOp::Insert {
+                insert: TextInsert::Text("🌍 tail".into()),
+                format: None,
+            },
+        ];
+        page.apply_text_delta("rich", "prop:text", &rich_delta, 3)?;
+
+        let warm = verify_snapshot_and_paths(&page, "initial history")?;
+        let base_ptr = Arc::as_ptr(&warm);
+        drop(warm);
+
+        let verify_history_step = |page: &mut PageDocSession, label: &str| -> DocResult {
+            {
+                let cache = page.snapshot_cache_mut();
+                assert!(
+                    cache.pending_topology_patch.is_some(),
+                    "expected pending_topology_patch at {label}"
+                );
+                assert!(
+                    !cache.dirty_blocks.contains("note"),
+                    "parent leaf must not be dirtied at {label}"
+                );
+            }
+            // Phase 1/2 check: read_page_title() before read_page_snapshot_arc() keeps pending patch.
+            assert_eq!(page.read_page_title()?.as_deref(), Some("Title"));
+            {
+                let cache = page.snapshot_cache_mut();
+                assert!(
+                    cache.dirty_blocks.is_empty(),
+                    "dirty_blocks after title at {label}"
+                );
+                assert!(
+                    cache.pending_topology_patch.is_some(),
+                    "read_page_title must not consume pending_topology_patch at {label}"
+                );
+            }
+            let snap = verify_snapshot_and_paths(page, label)?;
+            assert_eq!(
+                Arc::as_ptr(&snap),
+                base_ptr,
+                "expected in-place Arc reuse at {label}"
+            );
+            let mut cold = PageDocSession::new(page.guid(), 99)?;
+            cold.apply_remote_update_v1(&page.encode_update_v1()?)?;
+            assert_eq!(
+                page.export_doc_json()?,
+                cold.export_doc_json()?,
+                "export_doc_json mismatch at {label}"
+            );
+            assert_eq!(
+                crate::refs::extract_outbound_doc_refs(&snap),
+                crate::refs::extract_outbound_doc_refs(&cold.read_page_snapshot()?),
+                "outbound refs mismatch at {label}"
+            );
+            assert!(
+                page.has_clean_topology(),
+                "clean_topology must stay warm at {label}"
+            );
+            drop(snap);
+            Ok(())
+        };
+
+        // 1. Split -> Undo -> Redo -> Undo across start, middle (rich UTF-16), end, and tail-split (2-entry).
+        let split_cases = [
+            ("p0", "p0-h", 5u64, "start-mid"),
+            ("p0", "p0-tail", 11u64, "start-tail"),
+            ("rich", "rich-h", 8u64, "rich-utf16"),
+            ("p-last", "p-last-h", 4u64, "end-mid"),
+            ("p-last", "p-last-tail", 9u64, "end-tail"),
+        ];
+        let mut ts = 20u64;
+        for (target, new_id, offset, tag) in split_cases {
+            ts += 1000;
+            assert!(
+                page.split_text_block(target, new_id, offset, para(""), ts)?
+                    .is_some()
+            );
+            verify_history_step(&mut page, &format!("split {tag}"))?;
+            assert!(page.undo()?.is_some());
+            verify_history_step(&mut page, &format!("undo split {tag}"))?;
+            assert!(page.redo()?.is_some());
+            verify_history_step(&mut page, &format!("redo split {tag}"))?;
+            assert!(page.undo()?.is_some());
+            verify_history_step(&mut page, &format!("undo2 split {tag}"))?;
+        }
+
+        // 2. Merge -> Undo -> Redo (non-empty and empty source).
+        ts += 1000;
+        assert!(
+            page.split_text_block("p20", "p20-empty", 12, para(""), ts)?
+                .is_some()
+        );
+        verify_history_step(&mut page, "prep empty merge")?;
+        for (target, source, tag) in [
+            ("p20", "p20-empty", "empty-merge"),
+            ("p1", "p2", "nonempty-merge"),
+        ] {
+            ts += 1000;
+            assert!(
+                page.merge_with_previous_text_block(target, source, "note", ts)?
+                    .1
+                    .is_some()
+            );
+            verify_history_step(&mut page, &format!("merge {tag}"))?;
+            assert!(page.undo()?.is_some());
+            verify_history_step(&mut page, &format!("undo merge {tag}"))?;
+            assert!(page.redo()?.is_some());
+            verify_history_step(&mut page, &format!("redo merge {tag}"))?;
+        }
+
+        // 3. Consecutive stack: Enter x 3 -> Undo x 3 -> Redo x 3 -> Enter.
+        let mut cur = "p10".to_owned();
+        for i in 0..3 {
+            ts += 1000;
+            let next = format!("chain-{i}");
+            assert!(
+                page.split_text_block(&cur, &next, 2, para(""), ts)?
+                    .is_some()
+            );
+            verify_history_step(&mut page, &format!("chain enter {i}"))?;
+            cur = next;
+        }
+        for i in 0..3 {
+            assert!(page.undo()?.is_some());
+            verify_history_step(&mut page, &format!("chain undo {i}"))?;
+        }
+        for i in 0..3 {
+            assert!(page.redo()?.is_some());
+            verify_history_step(&mut page, &format!("chain redo {i}"))?;
+        }
+        ts += 1000;
+        assert!(
+            page.split_text_block(&cur, "chain-after", 0, para(""), ts)?
+                .is_some()
+        );
+        verify_history_step(&mut page, "chain final enter")?;
+        Ok(())
+    }
+
+    #[test]
+    fn history_splice_fails_closed_on_adversarial_and_special_cases() -> DocResult {
+        use crate::schema::{ListType, SurfaceElementSpec};
+        use crate::session::HistoryGroupId;
+
+        let mut page = seed_multi_note_page(10)?;
+        page.add_block(
+            "num1",
+            BlockSpec::List {
+                list_type: ListType::Numbered,
+                checked: false,
+                text: "one".into(),
+                order: Some(1),
+            },
+            Some("note"),
+            None,
+            2,
+        )?;
+        page.add_block(
+            "num2",
+            BlockSpec::List {
+                list_type: ListType::Numbered,
+                checked: false,
+                text: "two".into(),
+                order: Some(2),
+            },
+            Some("note"),
+            None,
+            3,
+        )?;
+        page.add_block(
+            "h1",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::H1,
+                text: "Heading".into(),
+            },
+            Some("note"),
+            None,
+            4,
+        )?;
+        page.add_block("under-h1", para("hidden child"), Some("note"), None, 5)?;
+        page.add_block("surface", BlockSpec::Surface, Some("root"), None, 6)?;
+        page.add_surface_element(
+            "surface",
+            "s1",
+            "a0",
+            SurfaceElementSpec::Shape {
+                shape_type: "rect".into(),
+                xywh: "[0,0,100,100]".into(),
+                seed: 1,
+                filled: true,
+                text: None,
+            },
+            7,
+        )?;
+        let warm = verify_snapshot_and_paths(&page, "adv initial")?;
+        drop(warm);
+
+        // 1. Shared Arc<PageSnapshot> held across Undo/Redo leaves old Arc untouched.
+        assert!(
+            page.split_text_block("p3", "p3-s", 4, para(""), 100)?
+                .is_some()
+        );
+        let held = verify_snapshot_and_paths(&page, "adv before shared undo")?;
+        let held_copy = (*held).clone();
+        assert!(page.undo()?.is_some());
+        let after_undo = verify_snapshot_and_paths(&page, "adv shared undo")?;
+        assert_ne!(Arc::as_ptr(&held), Arc::as_ptr(&after_undo));
+        assert_eq!(*held, held_copy);
+        drop(held);
+        drop(after_undo);
+
+        // 2. Numbered list split/undo/redo matches uncached numbered_index.
+        assert!(
+            page.split_text_block(
+                "num1",
+                "num1-s",
+                1,
+                BlockSpec::List {
+                    list_type: ListType::Numbered,
+                    checked: false,
+                    text: "".into(),
+                    order: None,
+                },
+                200,
+            )?
+            .is_some()
+        );
+        drop(verify_snapshot_and_paths(&page, "numbered split")?);
+        assert!(page.undo()?.is_some());
+        drop(verify_snapshot_and_paths(&page, "numbered undo")?);
+        assert!(page.redo()?.is_some());
+        drop(verify_snapshot_and_paths(&page, "numbered redo")?);
+
+        // 3. Spoofing #1: merge lifting children -> Undo must NOT arm pending_topology_patch.
+        assert!(
+            page.merge_with_previous_text_block("p9", "sub-parent", "note", 300)?
+                .1
+                .is_some()
+        );
+        drop(verify_snapshot_and_paths(&page, "lift merge")?);
+        assert!(page.undo()?.is_some());
+        assert!(page.snapshot_cache_mut().pending_topology_patch.is_none());
+        assert!(page.take_last_history_topology_patch().is_none());
+        drop(verify_snapshot_and_paths(&page, "lift merge undo")?);
+
+        // 4. Spoofing #2: collapsed heading split (index > slot + 1) -> Undo/Redo fail closed.
+        assert!(
+            page.split_text_block_with_collapsed("h1", "h1-after", 3, para(""), true, 400)?
+                .is_some()
+        );
+        drop(verify_snapshot_and_paths(&page, "collapsed h1 split")?);
+        assert!(page.undo()?.is_some());
+        assert!(page.snapshot_cache_mut().pending_topology_patch.is_none());
+        drop(verify_snapshot_and_paths(&page, "collapsed h1 undo")?);
+        assert!(page.redo()?.is_some());
+        assert!(page.snapshot_cache_mut().pending_topology_patch.is_none());
+        drop(verify_snapshot_and_paths(&page, "collapsed h1 redo")?);
+
+        // 5. Spoofing #3: HistoryGroupId / structural_edit compound add_block + distant reorder_child.
+        let group = HistoryGroupId::next();
+        assert!(
+            page.structural_edit_checked(
+                500,
+                Some(group),
+                |p| {
+                    p.add_block("grp-new", para("grouped"), Some("note"), Some(1), 500)?;
+                    p.reorder_child("note", "p8", 2, 500)?;
+                    Ok(())
+                },
+                |_, _| Ok(()),
+            )?
+            .is_some()
+        );
+        drop(verify_snapshot_and_paths(&page, "compound group")?);
+        assert!(page.undo()?.is_some());
+        assert!(page.snapshot_cache_mut().pending_topology_patch.is_none());
+        drop(verify_snapshot_and_paths(&page, "compound group undo")?);
+        assert!(page.redo()?.is_some());
+        assert!(page.snapshot_cache_mut().pending_topology_patch.is_none());
+        drop(verify_snapshot_and_paths(&page, "compound group redo")?);
+
+        // 6. Surface order refresh invalidation clears pending_topology_patch & clean_topology.
+        assert!(
+            page.split_text_block("p4", "p4-surf", 4, para(""), 600)?
+                .is_some()
+        );
+        drop(verify_snapshot_and_paths(&page, "before surface dirty")?);
+        // Simulate raw surface mutation flag so refresh_surfaces_after_history runs full refresh.
+        let _ = page.inner_mut();
+        drop(verify_snapshot_and_paths(&page, "after inner_mut")?);
+        assert!(page.undo()?.is_some());
+        assert!(page.snapshot_cache_mut().pending_topology_patch.is_none());
+        assert!(page.take_last_history_topology_patch().is_none());
+        drop(verify_snapshot_and_paths(&page, "after inner_mut undo")?);
+
         Ok(())
     }
 }

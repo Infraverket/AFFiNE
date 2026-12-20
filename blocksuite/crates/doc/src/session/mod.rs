@@ -276,6 +276,9 @@ pub struct PageDocSession {
     in_compound_graph_scope: Cell<bool>,
     tx_child_graph: RefCell<Option<TxChildGraph>>,
     clean_topology: RefCell<Option<TxChildGraph>>,
+    history_splice_origins: RefCell<export::HistorySpliceOriginTable>,
+    last_history_topology_patch: Option<crate::read::DirectTopologyPatch>,
+    in_direct_topology_commit: Cell<bool>,
     last_text_deletion: Option<(String, u64)>,
     validation_shadow: RefCell<Option<Box<ValidationShadow>>>,
     unclaimed_commits: Vec<SessionCommit<SelectionSnapshot>>,
@@ -363,6 +366,9 @@ impl PageDocSession {
             in_compound_graph_scope: Cell::new(false),
             tx_child_graph: RefCell::new(None),
             clean_topology: RefCell::new(None),
+            history_splice_origins: RefCell::default(),
+            last_history_topology_patch: None,
+            in_direct_topology_commit: Cell::new(false),
             last_text_deletion: None,
             validation_shadow: RefCell::new(None),
             open_history_group: None,
@@ -469,6 +475,11 @@ impl PageDocSession {
 
     pub(crate) fn snapshot_cache_mut(&self) -> std::cell::RefMut<'_, SnapshotReadCache> {
         self.snapshot_cache.borrow_mut()
+    }
+
+    /// Take the validated single-step topology patch from the most recent history step.
+    pub fn take_last_history_topology_patch(&mut self) -> Option<crate::read::DirectTopologyPatch> {
+        self.last_history_topology_patch.take()
     }
 
     pub(crate) fn surface_element_order_matches(

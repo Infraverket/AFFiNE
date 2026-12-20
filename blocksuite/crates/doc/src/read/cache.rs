@@ -48,6 +48,7 @@ pub(crate) struct SnapshotReadCache {
     pub(super) dirty_blocks: BTreeSet<String>,
     pub(super) dirty_surface_elements: BTreeMap<String, SurfaceElementDirtyPatch>,
     pub(super) surface_ids: BTreeSet<String>,
+    pub(super) page_block_ids: BTreeSet<String>,
     pub(super) evicted_topology: HashMap<String, (String, Vec<String>)>,
     pub(super) assembled: Option<Arc<PageSnapshot>>,
     pub(super) assembled_paths: HashMap<String, NodePath>,
@@ -73,6 +74,7 @@ impl SnapshotReadCache {
         self.dirty_blocks.clear();
         self.dirty_surface_elements.clear();
         self.surface_ids.clear();
+        self.page_block_ids.clear();
         self.evicted_topology.clear();
         self.assembled = None;
         self.assembled_paths.clear();
@@ -96,6 +98,7 @@ impl SnapshotReadCache {
             self.assembled_full_rebuild = true;
         }
         self.surface_ids.remove(block_id);
+        self.page_block_ids.remove(block_id);
         self.dirty_surface_elements.remove(block_id);
         if !self.dirty_blocks.contains(block_id) {
             self.dirty_blocks.insert(block_id.to_owned());
@@ -174,6 +177,11 @@ impl SnapshotReadCache {
         } else {
             self.surface_ids.remove(&block_id);
         }
+        if leaf.flavour == "affine:page" {
+            self.page_block_ids.insert(block_id.clone());
+        } else {
+            self.page_block_ids.remove(&block_id);
+        }
         self.leaves.insert(block_id, leaf);
     }
 }
@@ -212,11 +220,7 @@ impl PageDocSession {
                     cache.clear();
                     return Err(err);
                 }
-                let page_id = cache
-                    .leaves
-                    .iter()
-                    .find(|(_, leaf)| leaf.flavour == "affine:page")
-                    .map(|(id, _)| id.as_str());
+                let page_id = cache.page_block_ids.first().map(String::as_str);
                 match page_id {
                     None => return Ok(None),
                     Some(id) => {
@@ -352,6 +356,7 @@ impl PageDocSession {
                 cache.assembled_full_rebuild = true;
                 cache.leaves.remove(&id);
                 cache.surface_ids.remove(&id);
+                cache.page_block_ids.remove(&id);
             }
         }
         Ok(())
@@ -468,6 +473,7 @@ impl PageDocSession {
             } else {
                 cache.leaves.remove(&id);
                 cache.surface_ids.remove(&id);
+                cache.page_block_ids.remove(&id);
             }
         }
         Ok(())
