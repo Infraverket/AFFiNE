@@ -2354,3 +2354,200 @@ fn generation_ensure_steady_state_is_lock_free_and_lifecycle_lock_is_non_queuein
     db.pool().close().await;
   });
 }
+
+#[test]
+fn corrupt_legacy_workspace_root_fails_once_and_does_not_block_healthy_workspace() {
+  let cluster = PgCluster::from_env_or_docker().expect("test postgres cluster");
+  let empty = EmptyDbGuard::create(&cluster, "s_corrupt_legacy");
+
+  test_runtime().block_on(async {
+    let db = setup_db(&empty.url).await;
+    let pool = db.pool().clone();
+    renew_lockless_v2_lease(&pool).await.unwrap();
+
+    let owner_id = format!("owner-{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO users(id, name, email, registered, disabled) VALUES ($1, 'Owner', $2, true, false)")
+      .bind(&owner_id)
+      .bind(format!("{owner_id}@affine.test"))
+      .execute(&pool)
+      .await
+      .unwrap();
+
+    let ws_corrupt = format!("ws-corrupt-{}", Uuid::new_v4().simple());
+    let ws_healthy = format!("ws-healthy-{}", Uuid::new_v4().simple());
+    for ws in [&ws_corrupt, &ws_healthy] {
+      sqlx::query("INSERT INTO workspaces(id) VALUES ($1)")
+        .bind(ws)
+        .execute(&pool)
+        .await
+        .unwrap();
+      sqlx::query(
+        "INSERT INTO workspace_members(id, workspace_id, user_id, role, source, state)
+         VALUES ($1, $2, $3, 'owner', 'legacy', 'active')",
+      )
+      .bind(format!("m-{}", Uuid::new_v4().simple()))
+      .bind(ws)
+      .bind(&owner_id)
+      .execute(&pool)
+      .await
+      .unwrap();
+    }
+
+    // Corrupt legacy workspace root snapshot must map to SourceInvalid.
+    let corrupt_blob = vec![0xff_u8];
+    let extract_err = server_search::doc_extract::extract_legacy_workspace(
+      &ws_corrupt,
+      Some(corrupt_blob.clone()),
+      "1".to_owned(),
+    )
+    .expect_err("corrupt legacy root snapshot must fail with SourceInvalid");
+    assert!(
+      matches!(extract_err, SearchError::SourceInvalid(_)),
+      "expected SourceInvalid, got: {extract_err:?}"
+    );
+
+    sqlx::query("INSERT INTO snapshots(workspace_id, guid, blob, updated_at) VALUES ($1, $2, $3, now())")
+      .bind(&ws_corrupt)
+      .bind(&ws_corrupt)
+      .bind(&corrupt_blob)
+      .execute(&pool)
+      .await
+      .unwrap();
+
+    // Healthy legacy workspace with a valid root doc listing doc-healthy.
+    let healthy_root_blob = {
+      let root = y_octo::Doc::with_client(1);
+      let mut meta = root.get_or_create_map("meta").unwrap();
+      let mut pages = root.create_array().unwrap();
+      let mut page = root.create_map().unwrap();
+      page
+        .insert("id".to_owned(), y_octo::Any::String("doc-healthy".into()))
+        .unwrap();
+      page.insert("trash".to_owned(), y_octo::Any::False).unwrap();
+      pages.push(page).unwrap();
+      meta.insert("pages".to_owned(), pages).unwrap();
+      root.encode_update_v1().unwrap()
+    };
+    sqlx::query("INSERT INTO snapshots(workspace_id, guid, blob, updated_at) VALUES ($1, $2, $3, now())")
+      .bind(&ws_healthy)
+      .bind(&ws_healthy)
+      .bind(&healthy_root_blob)
+      .execute(&pool)
+      .await
+      .unwrap();
+    sqlx::query("INSERT INTO snapshots(workspace_id, guid, blob, updated_at) VALUES ($1, $2, $3, now())")
+      .bind(&ws_healthy)
+      .bind("doc-healthy")
+      .bind(build_test_doc("Healthy Legacy Doc", "healthy legacy searchable token", "doc-healthy"))
+      .execute(&pool)
+      .await
+      .unwrap();
+
+    let runtime = SearchRuntime::new(
+      pool.clone(),
+      Arc::new(CommunityQuotaGate::new()),
+      enabled_search_config(),
+    )
+    .expect("build search runtime");
+    runtime.initialize().await.unwrap();
+
+    for _ in 0..30 {
+      runtime.reconcile_pending(50).await.unwrap();
+      let healthy_covered: Option<bool> = sqlx::query_scalar(
+        "SELECT covered FROM search_projection.workspace_states WHERE workspace_id = $1 ORDER BY updated_at DESC LIMIT 1",
+      )
+      .bind(&ws_healthy)
+      .fetch_optional(&pool)
+      .await
+      .unwrap();
+      if runtime.active_generation().await.is_ok() && healthy_covered == Some(true) {
+        break;
+      }
+    }
+
+    let active_gen = runtime.active_generation().await.expect("generation must activate");
+
+    let (last_error, is_infinity, covered, claim_fence, updated_at): (
+      Option<String>,
+      bool,
+      bool,
+      Option<i64>,
+      chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+      "SELECT last_error, available_at = 'infinity'::timestamptz, covered, claim_fence, updated_at
+       FROM search_projection.workspace_states
+       WHERE generation_id = $1 AND workspace_id = $2",
+    )
+    .bind(active_gen.id)
+    .bind(&ws_corrupt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(last_error.as_deref(), Some("search_workspace_reconcile_failed"));
+    assert!(is_infinity, "corrupt workspace must set available_at = 'infinity'");
+    assert!(!covered, "corrupt workspace must remain uncovered");
+
+    // Subsequent reconcile beats must not re-claim or retry the permanently failed workspace.
+    for _ in 0..3 {
+      runtime.reconcile_pending(50).await.unwrap();
+    }
+    let (fence_after, updated_after): (Option<i64>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+      "SELECT claim_fence, updated_at
+       FROM search_projection.workspace_states
+       WHERE generation_id = $1 AND workspace_id = $2",
+    )
+    .bind(active_gen.id)
+    .bind(&ws_corrupt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(fence_after, claim_fence, "corrupt workspace must fail only once");
+    assert_eq!(updated_after, updated_at, "corrupt workspace state must not churn");
+
+    // Healthy workspace is indexed and searchable.
+    let search_req = SearchRequest {
+      table: SearchTable::Block,
+      query: SearchQuery {
+        query_type: "match".to_owned(),
+        field: Some("content".to_owned()),
+        match_value: Some("healthy legacy searchable token".to_owned()),
+        query: None,
+        queries: None,
+        occur: None,
+        boost: None,
+      },
+      options: SearchOptions {
+        fields: vec!["docId".to_owned(), "content".to_owned()],
+        highlights: vec![],
+        pagination: SearchPagination {
+          limit: Some(10),
+          skip: None,
+          cursor: None,
+        },
+      },
+    };
+    let healthy_res = runtime
+      .search_authorized(&owner_id, &ws_healthy, search_req.clone())
+      .await
+      .expect("healthy workspace must be searchable");
+    let healthy_docs: std::collections::BTreeSet<String> = healthy_res["nodes"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|n| n["fields"]["doc_id"][0].as_str().unwrap().to_owned())
+      .collect();
+    assert!(
+      healthy_docs.contains("doc-healthy"),
+      "expected doc-healthy in search results, got: {healthy_docs:?}"
+    );
+
+    // Searching the failed workspace returns index_failed.
+    let corrupt_err = runtime
+      .search_authorized(&owner_id, &ws_corrupt, search_req)
+      .await
+      .expect_err("failed workspace search must return error");
+    assert_eq!(corrupt_err.error_code(), "index_failed");
+
+    db.pool().close().await;
+  });
+}

@@ -1347,7 +1347,7 @@ pub fn build_router(app: Arc<AppState>) -> Router {
       );
   }
   if matrix.graphql_flavor_api {
-    let blobs_router = Router::new()
+    let blobs_v1_router = Router::new()
       .route(
         "/api/workspaces/{workspace_id}/blobs/v1/{name}",
         get(rest::blobs::handle_get_blob_v1),
@@ -1360,6 +1360,12 @@ pub fn build_router(app: Arc<AppState>) -> Router {
         "/api/workspaces/{workspace_id}/readable-blob-manifest/v1",
         get(rest::blobs::handle_get_readable_blob_manifest_v1),
       )
+      .layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        rest::blobs::blobs_default_throttle_middleware,
+      ))
+      .layer(axum::middleware::map_response(rest::blobs::with_private_no_store));
+    let blobs_router = Router::new()
       .route(
         "/api/workspaces/{workspace_id}/blobs/{name}",
         get(rest::blobs::handle_get_legacy_blob),
@@ -1389,6 +1395,7 @@ pub fn build_router(app: Arc<AppState>) -> Router {
         rest::blobs::blobs_default_throttle_middleware,
       ));
     router = router
+      .merge(blobs_v1_router)
       .merge(blobs_router)
       .merge(rest::oauth::router())
       .merge(rest::captcha::router())

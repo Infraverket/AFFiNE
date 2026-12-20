@@ -1743,3 +1743,335 @@ fn native_session_exchange_single_connection_pool_and_zod_validation() {
     db.pool().close().await;
   });
 }
+
+struct ToggleUnavailableQuotaGate {
+  fail_unavailable: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl server_spi::QuotaGate for ToggleUnavailableQuotaGate {
+  async fn resolve_workspace_grant(
+    &self,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+  ) -> Result<server_types::AccessGrant, server_types::DomainError> {
+    if self.fail_unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+      return Err(server_types::DomainError::Unavailable(
+        "blob_access_unavailable".to_owned(),
+      ));
+    }
+    let _ = (tx, workspace_id, now);
+    Ok(server_types::AccessGrant {
+      tier: server_types::LicenseTier::SelfhostDefault,
+      billing_subject: server_types::BillingSubject::Owner,
+      seat_quantity: Some(10),
+      expires_at: None,
+      limits: server_types::Limits {
+        blob_limit_bytes: 10 * 1024 * 1024,
+        storage_quota_bytes: 100 * 1024 * 1024,
+        seat_limit: 10,
+        seat_quota_bytes: None,
+        history_period_seconds: 86_400,
+        copilot_action_limit: Some(100),
+      },
+      rights: server_types::Rights {
+        commercial: false,
+        copilot_byok: false,
+        unlimited_copilot: false,
+      },
+      diagnostics: Vec::new(),
+    })
+  }
+
+  async fn check_seat_admission(
+    &self,
+    _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    _workspace_id: &str,
+    _current_seats: i32,
+    _requested_seats: i32,
+    _now: chrono::DateTime<chrono::Utc>,
+  ) -> Result<server_types::AccessGrant, server_types::DomainError> {
+    Ok(server_types::AccessGrant {
+      tier: server_types::LicenseTier::SelfhostDefault,
+      billing_subject: server_types::BillingSubject::Owner,
+      seat_quantity: Some(10),
+      expires_at: None,
+      limits: server_types::Limits {
+        blob_limit_bytes: 10 * 1024 * 1024,
+        storage_quota_bytes: 100 * 1024 * 1024,
+        seat_limit: 10,
+        seat_quota_bytes: None,
+        history_period_seconds: 86_400,
+        copilot_action_limit: Some(100),
+      },
+      rights: server_types::Rights {
+        commercial: false,
+        copilot_byok: false,
+        unlimited_copilot: false,
+      },
+      diagnostics: Vec::new(),
+    })
+  }
+}
+
+struct ToggleUnavailableExtension {
+  inner: CommunityExtension,
+  fail_unavailable: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl server_spi::ServerExtension for ToggleUnavailableExtension {
+  fn edition_name(&self) -> &'static str {
+    self.inner.edition_name()
+  }
+
+  fn quota_gate(&self) -> Arc<dyn server_spi::QuotaGate> {
+    Arc::new(ToggleUnavailableQuotaGate {
+      fail_unavailable: Arc::clone(&self.fail_unavailable),
+    })
+  }
+
+  fn session_policy(&self) -> Arc<dyn server_spi::SessionPolicyHook> {
+    self.inner.session_policy()
+  }
+
+  fn copilot_policy(&self) -> Arc<dyn server_spi::CopilotPolicySpi> {
+    self.inner.copilot_policy()
+  }
+}
+
+#[test]
+fn blob_v1_endpoints_set_private_no_store_on_success_and_errors() {
+  with_migrated_db(|db_url| async move {
+    let db = connect_db(&db_url).await;
+    let fail_unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ext = Arc::new(ToggleUnavailableExtension {
+      inner: CommunityExtension::new(),
+      fail_unavailable: Arc::clone(&fail_unavailable),
+    });
+    let state = AppState::new(db.clone(), None, RuntimeConfig::default(), ext);
+    let app = build_router(Arc::clone(&state));
+
+    let owner = state
+      .auth
+      .create_first_admin_user(server_domain::auth::CreateAdminUserInput {
+        name: Some("Alice".into()),
+        email: "alice-blob-v1@affine.test".into(),
+        password: "AlicePassword123".into(),
+        client_version: None,
+      })
+      .await
+      .unwrap();
+    let alice_cookie = format!("affine_session={}", owner.session_id);
+
+    let outsider_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+      "INSERT INTO users (id, name, email, registered, disabled) VALUES ($1, 'Carol', 'carol-blob-v1@affine.test', true, false)",
+    )
+    .bind(&outsider_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let outsider_session = state.auth.issue_cookie_session_for_user(&outsider_id).await.unwrap();
+    let carol_cookie = format!("affine_session={}", outsider_session.session_id);
+
+    let (status, ws_json) = post_graphql(
+      &app,
+      Some(("cookie", &alice_cookie)),
+      "mutation { createWorkspace { id } }",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ws_id = ws_json["data"]["createWorkspace"]["id"].as_str().unwrap().to_owned();
+
+    let doc_bytes = {
+      let doc = y_octo::Doc::with_client(1);
+      let mut blocks = doc.get_or_create_map("blocks").unwrap();
+      let mut page = doc.create_map().unwrap();
+      page.insert("sys:id".to_owned(), "page-root".to_owned()).unwrap();
+      page.insert("sys:flavour".to_owned(), "affine:page".to_owned()).unwrap();
+      let mut children = doc.create_array().unwrap();
+      children.push("img-1").unwrap();
+      page.insert("sys:children".to_owned(), children).unwrap();
+      blocks.insert("page-root".to_owned(), page).unwrap();
+
+      let mut img = doc.create_map().unwrap();
+      img.insert("sys:id".to_owned(), "img-1".to_owned()).unwrap();
+      img.insert("sys:flavour".to_owned(), "affine:image".to_owned()).unwrap();
+      img.insert("prop:sourceId".to_owned(), "blob-ok".to_owned()).unwrap();
+      blocks.insert("img-1".to_owned(), img).unwrap();
+      doc.encode_update_v1().unwrap()
+    };
+    sqlx::query("INSERT INTO snapshots (workspace_id, guid, blob, updated_at) VALUES ($1, 'doc-live', $2, now())")
+      .bind(&ws_id)
+      .bind(&doc_bytes)
+      .execute(db.pool())
+      .await
+      .unwrap();
+    state
+      .blobs
+      .put_blob(&ws_id, "blob-ok", "text/plain", b"hello".to_vec())
+      .await
+      .unwrap();
+
+    let invalid_bearer = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.invalid";
+    let cases = [
+      (
+        "blob_v1 200",
+        format!("/api/workspaces/{ws_id}/blobs/v1/blob-ok?sourceType=currentDoc&docId=doc-live"),
+        Some(("cookie", alice_cookie.as_str())),
+        false,
+        StatusCode::OK,
+      ),
+      (
+        "blob_v1 400 missing query",
+        format!("/api/workspaces/{ws_id}/blobs/v1/blob-ok"),
+        Some(("cookie", alice_cookie.as_str())),
+        false,
+        StatusCode::BAD_REQUEST,
+      ),
+      (
+        "blob_v1 401 invalid bearer",
+        format!("/api/workspaces/{ws_id}/blobs/v1/blob-ok?sourceType=currentDoc&docId=doc-live"),
+        Some(("authorization", invalid_bearer)),
+        false,
+        StatusCode::UNAUTHORIZED,
+      ),
+      (
+        "blob_v1 403 outsider",
+        format!("/api/workspaces/{ws_id}/blobs/v1/blob-ok?sourceType=currentDoc&docId=doc-live"),
+        Some(("cookie", carol_cookie.as_str())),
+        false,
+        StatusCode::FORBIDDEN,
+      ),
+      (
+        "blob_v1 404 missing key",
+        format!("/api/workspaces/{ws_id}/blobs/v1/missing-key?sourceType=currentDoc&docId=doc-live"),
+        Some(("cookie", alice_cookie.as_str())),
+        false,
+        StatusCode::NOT_FOUND,
+      ),
+      (
+        "blob_v1 503 unavailable",
+        format!("/api/workspaces/{ws_id}/blobs/v1/blob-ok?sourceType=currentDoc&docId=doc-live"),
+        Some(("cookie", alice_cookie.as_str())),
+        true,
+        StatusCode::SERVICE_UNAVAILABLE,
+      ),
+      (
+        "blob_manifest_v1 200",
+        format!("/api/workspaces/{ws_id}/blob-manifest/v1?sourceType=currentDoc&docId=doc-live"),
+        Some(("cookie", alice_cookie.as_str())),
+        false,
+        StatusCode::OK,
+      ),
+      (
+        "blob_manifest_v1 400 invalid history timestamp",
+        format!("/api/workspaces/{ws_id}/blob-manifest/v1?sourceType=history&docId=doc-live&timestampMs=not-a-num"),
+        Some(("cookie", alice_cookie.as_str())),
+        false,
+        StatusCode::BAD_REQUEST,
+      ),
+      (
+        "blob_manifest_v1 401 invalid bearer",
+        format!("/api/workspaces/{ws_id}/blob-manifest/v1?sourceType=currentDoc&docId=doc-live"),
+        Some(("authorization", invalid_bearer)),
+        false,
+        StatusCode::UNAUTHORIZED,
+      ),
+      (
+        "blob_manifest_v1 403 outsider",
+        format!("/api/workspaces/{ws_id}/blob-manifest/v1?sourceType=currentDoc&docId=doc-live"),
+        Some(("cookie", carol_cookie.as_str())),
+        false,
+        StatusCode::FORBIDDEN,
+      ),
+      (
+        "blob_manifest_v1 503 unavailable",
+        format!("/api/workspaces/{ws_id}/blob-manifest/v1?sourceType=currentDoc&docId=doc-live"),
+        Some(("cookie", alice_cookie.as_str())),
+        true,
+        StatusCode::SERVICE_UNAVAILABLE,
+      ),
+      (
+        "readable_blob_manifest_v1 200",
+        format!("/api/workspaces/{ws_id}/readable-blob-manifest/v1"),
+        Some(("cookie", alice_cookie.as_str())),
+        false,
+        StatusCode::OK,
+      ),
+      (
+        "readable_blob_manifest_v1 400 invalid cursor",
+        format!("/api/workspaces/{ws_id}/readable-blob-manifest/v1?cursor=!!!"),
+        Some(("cookie", alice_cookie.as_str())),
+        false,
+        StatusCode::BAD_REQUEST,
+      ),
+      (
+        "readable_blob_manifest_v1 401 anonymous",
+        format!("/api/workspaces/{ws_id}/readable-blob-manifest/v1"),
+        None,
+        false,
+        StatusCode::UNAUTHORIZED,
+      ),
+      (
+        "readable_blob_manifest_v1 403 outsider",
+        format!("/api/workspaces/{ws_id}/readable-blob-manifest/v1"),
+        Some(("cookie", carol_cookie.as_str())),
+        false,
+        StatusCode::FORBIDDEN,
+      ),
+      (
+        "readable_blob_manifest_v1 503 unavailable",
+        format!("/api/workspaces/{ws_id}/readable-blob-manifest/v1"),
+        Some(("cookie", alice_cookie.as_str())),
+        true,
+        StatusCode::SERVICE_UNAVAILABLE,
+      ),
+      (
+        "blob_v1 400 duplicate query param",
+        format!("/api/workspaces/{ws_id}/blobs/v1/blob-ok?sourceType=currentDoc&docId=x&docId=y"),
+        Some(("cookie", alice_cookie.as_str())),
+        false,
+        StatusCode::BAD_REQUEST,
+      ),
+      (
+        "blob_manifest_v1 400 duplicate query param",
+        format!("/api/workspaces/{ws_id}/blob-manifest/v1?docId=x&docId=y"),
+        Some(("cookie", alice_cookie.as_str())),
+        false,
+        StatusCode::BAD_REQUEST,
+      ),
+      (
+        "readable_blob_manifest_v1 400 duplicate query param",
+        format!("/api/workspaces/{ws_id}/readable-blob-manifest/v1?limit=5&limit=5"),
+        Some(("cookie", alice_cookie.as_str())),
+        false,
+        StatusCode::BAD_REQUEST,
+      ),
+    ];
+
+    for (label, uri, auth_header, unavailable, expected_status) in cases {
+      fail_unavailable.store(unavailable, std::sync::atomic::Ordering::SeqCst);
+      let mut req = Request::builder().uri(&uri);
+      if let Some((k, v)) = auth_header {
+        req = req.header(k, v);
+      }
+      let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+      assert_eq!(
+        resp.status(),
+        expected_status,
+        "{label}: expected status {expected_status}, got {}",
+        resp.status()
+      );
+      assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("private, no-store"),
+        "{label}: missing Cache-Control: private, no-store"
+      );
+    }
+
+    fail_unavailable.store(false, std::sync::atomic::Ordering::SeqCst);
+    db.pool().close().await;
+  });
+}

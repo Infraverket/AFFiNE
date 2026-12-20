@@ -178,6 +178,13 @@ fn validate_blob_source_query(query: &BlobSourceQuery) -> Result<(&str, &str, Op
   })))
 }
 
+pub(crate) async fn with_private_no_store(mut resp: Response) -> Response {
+  resp
+    .headers_mut()
+    .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+  resp
+}
+
 /// Source-scoped blob read (`GET /api/workspaces/:id/blobs/v1/:name`), aligned
 /// with `v0.27.5` `core/workspaces/controller.ts:135-167`.
 pub(crate) async fn handle_get_blob_v1(
@@ -317,7 +324,7 @@ pub(crate) async fn handle_get_blob_manifest_v1(
       json_utf8_response(
         StatusCode::OK,
         serde_json::json!({ "version": 1, "entries": entries }),
-        true,
+        false,
       )
     }
     Err(DomainError::Unauthorized(_)) => envelope_to_http_response(LegacyErrorEnvelope {
@@ -400,7 +407,7 @@ pub(crate) async fn handle_get_readable_blob_manifest_v1(
       json_utf8_response(
         StatusCode::OK,
         serde_json::json!({ "version": 1, "entries": entries, "nextCursor": page.next_cursor }),
-        true,
+        false,
       )
     }
     Err(DomainError::Unauthorized(_)) => envelope_to_http_response(LegacyErrorEnvelope {

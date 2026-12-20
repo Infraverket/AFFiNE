@@ -79,8 +79,25 @@ impl SearchError {
       Self::ProviderUnavailable => "provider_unavailable",
       Self::IndexNotReady => "index_not_ready",
       Self::PermissionSyncing => "permission_syncing",
-      Self::IndexFailed(_) => "index_failed",
+      Self::IndexFailed(_) | Self::SourceInvalid(_) => "index_failed",
       _ => "internal_error",
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::SearchError;
+
+  #[test]
+  fn search_error_code_maps_source_invalid_to_index_failed() {
+    assert_eq!(
+      SearchError::SourceInvalid("corrupt root".to_owned()).error_code(),
+      "index_failed"
+    );
+    assert_eq!(
+      SearchError::IndexFailed("reconcile failed".to_owned()).error_code(),
+      "index_failed"
+    );
   }
 }
