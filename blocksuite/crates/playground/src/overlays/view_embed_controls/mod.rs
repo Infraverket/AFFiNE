@@ -73,7 +73,14 @@ impl PlaygroundView {
             || self.overlays.image_lightbox().is_some();
         if self.flow.embeds_shielded != embeds_shielded {
             self.flow.embeds_shielded = embeds_shielded;
-            self.env_rev += 1;
+            if self
+                .flow
+                .embed_states
+                .values()
+                .any(|state| *state == crate::block_flow::EmbedCardState::Active)
+            {
+                self.env_rev += 1;
+            }
             #[cfg(target_arch = "wasm32")]
             crate::wasm_preview::sync_embed_shield(embeds_shielded);
         }
@@ -307,19 +314,248 @@ impl PlaygroundView {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use blocksuite_playground_doc::{
         read::{BlockContent, ExternalEmbedKind},
         schema::BlockSpec,
     };
+    use ui::{KeyDownEvent, Keystroke, Modifiers, PlatformInput};
 
     use crate::{
-        HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundTheme,
+        DocPanelTab, HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundTheme,
+        PlaygroundView,
+        block_flow::EmbedCardState,
         overlays::{
             OverlayEvent,
             tests::{Session, element, open_with_options},
         },
         room_client::DocState,
     };
+
+    fn shield_page(block: Option<BlockSpec>) -> DocState {
+        let mut state = DocState::new("embed-shield", 74).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Page", 1)
+            .unwrap();
+        let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+        page.add_block(
+            "root",
+            BlockSpec::Page {
+                title: "Page".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block(
+            "note",
+            BlockSpec::Note { xywh: None },
+            Some("root"),
+            None,
+            2,
+        )
+        .unwrap();
+        if let Some(block) = block {
+            page.add_block("embed", block, Some("note"), None, 3)
+                .unwrap();
+        }
+        state
+    }
+
+    fn html_card() -> BlockSpec {
+        BlockSpec::ExternalEmbed {
+            kind: ExternalEmbedKind::Html,
+            url: String::new(),
+            title: None,
+            description: None,
+            html: Some("<p>Card</p>".into()),
+            caption: String::new(),
+        }
+    }
+
+    fn open_find(session: &Session) {
+        session
+            .headless
+            .dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers {
+                        platform: true,
+                        ..Default::default()
+                    },
+                    key: "f".into(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }));
+    }
+
+    fn iframe_visibility(view: &PlaygroundView) -> Vec<bool> {
+        let (width, height) = view.window_size;
+        view.reconcile_wasm_html_embeds(width, height - view.topbar_height());
+        view.wasm_html_embed_mounts()
+            .into_iter()
+            .map(|(_, visible)| visible)
+            .collect()
+    }
+
+    fn assert_embed_body_matches_state(session: &Session, expected: EmbedCardState) {
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |view, window, _| {
+                    let saved = view.layout.take().unwrap();
+                    let body = &saved.1.block("embed").unwrap().body;
+                    let width = view.current_page_geometry(view.window_size.0).column_width;
+                    let shielded = std::mem::replace(&mut view.flow.embeds_shielded, false);
+                    view.flow.embed_states.insert("embed".into(), expected);
+                    let explicit = view.ensure_layout(width, window).unwrap();
+                    let same_body = Rc::ptr_eq(body, &explicit.block("embed").unwrap().body);
+                    view.flow
+                        .embed_states
+                        .insert("embed".into(), EmbedCardState::Active);
+                    view.flow.embeds_shielded = shielded;
+                    view.layout = Some(saved);
+                    assert!(same_body, "{expected:?}");
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn find_shield_reuses_warm_layout_without_active_cards() {
+        for state in [
+            None,
+            Some(EmbedCardState::Idle),
+            Some(EmbedCardState::Selected),
+        ] {
+            let session = open_with_options(1280, 800, PlaygroundOptions::default());
+            session.view(|view, cx| {
+                view.set_document(shield_page(state.map(|_| html_card())), cx);
+                if let Some(state) = state {
+                    view.flow.embed_states.insert("embed".into(), state);
+                }
+            });
+            session.frame();
+            let (rev, warm) = session.view(|view, _| (view.env_rev, view.flow_layout().unwrap()));
+            for shielded in [true, false] {
+                if shielded {
+                    open_find(&session);
+                } else {
+                    session.key("escape");
+                }
+                let frame = session.frame();
+                assert_eq!(
+                    frame.elements.contains_key("overlay.page_find.query"),
+                    shielded
+                );
+                session.view(|view, _| {
+                    assert_eq!(view.flow.embeds_shielded, shielded, "{state:?}");
+                    assert_eq!(view.env_rev, rev, "{state:?}");
+                    assert!(Rc::ptr_eq(&warm, &view.flow_layout().unwrap()), "{state:?}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_shields_refresh_active_card_layout_and_visibility_at_the_edges() {
+        let session = open_with_options(1280, 800, PlaygroundOptions::default());
+        session.view(|view, cx| {
+            view.set_document(shield_page(Some(html_card())), cx);
+            view.flow
+                .embed_states
+                .insert("embed".into(), EmbedCardState::Active);
+        });
+        session.frame();
+        let (rev, mut previous) = session.view(|view, _| {
+            assert_eq!(iframe_visibility(view), [true]);
+            (view.env_rev, view.flow_layout().unwrap())
+        });
+        assert_embed_body_matches_state(&session, EmbedCardState::Active);
+        open_find(&session);
+        for (find, panel, shielded, bumps) in [
+            (true, None, true, 1),
+            (true, Some(DocPanelTab::Outline), true, 1),
+            (false, Some(DocPanelTab::Outline), true, 1),
+            (false, None, false, 2),
+        ] {
+            session.view(|view, cx| view.set_doc_panel_tab(panel, cx));
+            if !find && session.view(|view, _| view.page_find.is_some()) {
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |view, window, cx| {
+                            assert!(view.close_page_find(window, cx));
+                        })
+                        .unwrap();
+                });
+            }
+            session.frame();
+            let layout = session.view(|view, _| {
+                assert_eq!(view.page_find.is_some(), find);
+                assert_eq!(view.flow.embeds_shielded, shielded);
+                assert_eq!(view.env_rev, rev + bumps);
+                assert_eq!(
+                    view.flow.embed_states.get("embed"),
+                    Some(&EmbedCardState::Active)
+                );
+                assert_eq!(iframe_visibility(view), [!shielded]);
+                view.flow_layout().unwrap()
+            });
+            assert_eq!(Rc::ptr_eq(&previous, &layout), panel.is_some());
+            assert_embed_body_matches_state(
+                &session,
+                if shielded {
+                    EmbedCardState::Shielded
+                } else {
+                    EmbedCardState::Active
+                },
+            );
+            previous = layout;
+        }
+    }
+
+    #[test]
+    fn code_preview_visibility_obeys_first_frame_and_host_shields_without_active_cards() {
+        let session = open_with_options(1280, 800, PlaygroundOptions::default());
+        let rev = session.view(|view, cx| {
+            view.set_document(
+                shield_page(Some(BlockSpec::Code {
+                    language: Some("html".into()),
+                    text: "<main>\n<p>Preview</p>\n</main>".into(),
+                    caption: String::new(),
+                })),
+                cx,
+            );
+            view.set_html_code_preview_active("embed", true, cx);
+            view.set_doc_panel_tab(Some(DocPanelTab::Outline), cx);
+            assert!(view.flow_layout().is_none());
+            view.env_rev
+        });
+        for (local, host, visible) in [
+            (true, false, false),
+            (true, true, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            session.view(|view, cx| {
+                view.set_doc_panel_tab(local.then_some(DocPanelTab::Outline), cx);
+                view.set_host_embeds_shielded(host, cx);
+            });
+            session.frame();
+            session.view(|view, _| {
+                assert!(view.flow.embed_states.is_empty());
+                assert_eq!(view.flow.embeds_shielded, local);
+                assert_eq!(view.host_embeds_shielded, host);
+                assert_eq!(view.env_rev, rev);
+                assert_eq!(iframe_visibility(view), [visible]);
+            });
+        }
+    }
 
     fn open_empty_iframe(
         mode: PlaygroundMode,
